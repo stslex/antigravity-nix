@@ -1,0 +1,94 @@
+name: build & update
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3,15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Serialize runs: a dispatch during cron, or a push mid-update, must not cancel
+# an in-flight build or race two git pushes.
+concurrency:
+  group: antigravity-ci
+  cancel-in-progress: false
+
+jobs:
+  build-and-update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: cachix/install-nix-action@v30
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # --- update-only steps: skipped on push ---
+      - name: Bump sources.json
+        if: github.event_name != 'push'
+        run: ./scripts/update.sh
+
+      - name: Detect sources change
+        id: diff
+        if: github.event_name != 'push'
+        run: |
+          hub_changed=false
+          cli_changed=false
+          if ! git diff --quiet -- pkgs/antigravity-hub/sources.json; then
+            hub_changed=true
+          fi
+          if ! git diff --quiet -- pkgs/antigravity-cli/sources.json; then
+            cli_changed=true
+          fi
+          echo "hub_changed=$hub_changed" >> "$GITHUB_OUTPUT"
+          echo "cli_changed=$cli_changed" >> "$GITHUB_OUTPUT"
+          if [[ "$hub_changed" == "true" || "$cli_changed" == "true" ]]; then
+            echo "any_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "any_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A push tests against the current nixos-unstable runtime deps without
+      # committing flake.lock (avoiding a workflow loop).
+      - name: Refresh nixpkgs
+        if: github.event_name == 'push' || steps.diff.outputs.any_changed == 'true'
+        run: nix flake update nixpkgs
+
+      # --- build gate ---
+      - name: Build and verify
+        if: success() && (github.event_name == 'push' || steps.diff.outputs.any_changed == 'true')
+        run: |
+          nix build .#antigravity-hub -o result-hub --print-build-logs
+          nix build .#antigravity-cli -o result-cli --print-build-logs
+
+          expected_cli="$(jq -r .version pkgs/antigravity-cli/sources.json)"
+          actual_cli="$(./result-cli/bin/agy --version)"
+          echo "Built antigravity-cli: $actual_cli"
+          grep -qF "$expected_cli" <<<"$actual_cli"
+
+          grep -q '^Exec=antigravity %U$' ./result-hub/share/applications/antigravity-hub.desktop
+
+      # --- commit only in update-mode; never on push ---
+      - name: Commit and push
+        if: success() && github.event_name != 'push' && steps.diff.outputs.any_changed == 'true'
+        run: |
+          parts=()
+          if [[ "${{ steps.diff.outputs.hub_changed }}" == "true" ]]; then
+            hub_ver="$(jq -r .version pkgs/antigravity-hub/sources.json)"
+            parts+=("hub ${hub_ver}")
+          fi
+          if [[ "${{ steps.diff.outputs.cli_changed }}" == "true" ]]; then
+            cli_ver="$(jq -r .version pkgs/antigravity-cli/sources.json)"
+            parts+=("cli ${cli_ver}")
+          fi
+          summary="$(IFS=', '; echo "${parts[*]}")"
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add pkgs/antigravity-hub/sources.json pkgs/antigravity-cli/sources.json flake.lock
+          git commit -m "antigravity: ${summary}"
+          git push
